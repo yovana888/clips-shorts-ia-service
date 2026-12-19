@@ -29,10 +29,10 @@ jobs:
         shell: bash
         run: |
           set +e
-          snyk code test --sarif-file-output=snyk-code.sarif 2>&1 | tee snyk-output.txt
-          snyk_exit_code=${PIPESTATUS[0]}
-          echo "exit_code=$snyk_exit_code" >> "$GITHUB_OUTPUT"
-          exit 0
+          snyk code test \
+            --org=866d9e41-7438-4325-9d75-342627d1cef0 \
+            --exclude=node_modules,dist,build,coverage \
+            --sarif-file-output=snyk-code.sarif 2>&1 | tee snyk-output.txt
 
       - name: Create rich job summary
         if: always()
