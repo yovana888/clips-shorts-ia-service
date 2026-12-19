@@ -1,4 +1,4 @@
-name: Snyk Code
+name: Snyk Code - Security Scan
 
 on:
   pull_request:
