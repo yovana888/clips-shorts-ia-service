@@ -1,0 +1,194 @@
+name: Snyk Code
+
+on:
+  pull_request:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-code:
+    name: Snyk Code Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@master
+
+      - name: Run Snyk Code
+        id: snyk
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        shell: bash
+        run: |
+          set +e
+          snyk code test --sarif-file-output=snyk-code.sarif 2>&1 | tee snyk-output.txt
+          snyk_exit_code=${PIPESTATUS[0]}
+          echo "exit_code=$snyk_exit_code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Create rich job summary
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        shell: bash
+        run: |
+          summary="$GITHUB_STEP_SUMMARY"
+          echo '# 🛡️ Snyk Code — Security Report' >> "$summary"
+          echo >> "$summary"
+          if [ "$SNYK_EXIT_CODE" = "0" ]; then
+            echo '> ✅ **Status: Passed** · No findings caused the scan to fail.' >> "$summary"
+          else
+            echo '> ❌ **Status: Findings detected or scan failed** · Review the details below.' >> "$summary"
+          fi
+          echo >> "$summary"
+          echo '## 📊 Overview' >> "$summary"
+          if [ -s snyk-code.sarif ] && jq -e '.runs' snyk-code.sarif >/dev/null 2>&1; then
+            total=$(jq '[.runs[]?.results[]?] | length' snyk-code.sarif)
+            errors=$(jq '[.runs[]?.results[]? | select((.level // "") == "error")] | length' snyk-code.sarif)
+            warnings=$(jq '[.runs[]?.results[]? | select((.level // "") == "warning")] | length' snyk-code.sarif)
+            notes=$(jq '[.runs[]?.results[]? | select((.level // "") == "note")] | length' snyk-code.sarif)
+            {
+              echo '| Metric | Count |'
+              echo '|:--|--:|'
+              echo "| **Total findings** | **$total** |"
+              echo "| Error | $errors |"
+              echo "| Warning | $warnings |"
+              echo "| Note / Low | $notes |"
+            } >> "$summary"
+            echo >> "$summary"
+            if [ "$total" -gt 0 ]; then
+              echo '## 🔎 Findings' >> "$summary"
+              echo >> "$summary"
+              echo '| SARIF level | Finding | File | Line |' >> "$summary"
+              echo '|:--|:--|:--|--:|' >> "$summary"
+              jq -r '.runs[]?.results[]? | [((.level // "unknown") | ascii_upcase), ((.message.text // .ruleId // "Finding") | gsub("[|\\r\\n]"; " ")), (.locations[0].physicalLocation.artifactLocation.uri // "—"), ((.locations[0].physicalLocation.region.startLine // "") | tostring)] | "| " + join(" | ") + " |"' snyk-code.sarif >> "$summary"
+            else
+              echo '✅ No findings were listed in the SARIF report.' >> "$summary"
+            fi
+          else
+            echo 'SARIF report was not created or could not be parsed. See the raw scan output below.' >> "$summary"
+          fi
+          echo >> "$summary"
+          echo '<details>' >> "$summary"
+          echo '<summary>📋 Raw Snyk output</summary>' >> "$summary"
+          echo >> "$summary"
+          echo '```text' >> "$summary"
+          if [ -f snyk-output.txt ]; then cat snyk-output.txt >> "$summary"; else echo 'No output captured.' >> "$summary"; fi
+          echo '```' >> "$summary"
+          echo '</details>' >> "$summary"
+          echo >> "$summary"
+          echo '_PDF, SARIF and raw output are available as workflow artifacts._' >> "$summary"
+
+      - name: Set up Python
+        if: always()
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate PDF report
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          python -m pip install --quiet reportlab
+          python <<'PY'
+          import json
+          import os
+          from xml.sax.saxutils import escape
+          from reportlab.lib import colors
+          from reportlab.lib.enums import TA_CENTER
+          from reportlab.lib.pagesizes import A4, landscape
+          from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+          from reportlab.lib.units import mm
+          from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+
+          report = 'snyk-code-report.pdf'
+          sarif_path = 'snyk-code.sarif'
+          exit_code = os.environ.get('SNYK_EXIT_CODE', 'unknown')
+          data = {}
+          try:
+              with open(sarif_path, encoding='utf-8') as f:
+                  data = json.load(f)
+          except (OSError, json.JSONDecodeError):
+              pass
+
+          findings = []
+          for run in data.get('runs', []):
+              rules = {r.get('id'): r for r in run.get('tool', {}).get('driver', {}).get('rules', [])}
+              for item in run.get('results', []):
+                  loc = (item.get('locations') or [{}])[0].get('physicalLocation', {})
+                  artifact = loc.get('artifactLocation', {}).get('uri', '—')
+                  line = loc.get('region', {}).get('startLine', '—')
+                  rule = rules.get(item.get('ruleId'), {})
+                  message = item.get('message', {}).get('text') or rule.get('shortDescription', {}).get('text') or item.get('ruleId') or 'Finding'
+                  level = (item.get('level') or 'unknown').lower()
+                  findings.append((level, str(message), str(artifact), str(line)))
+
+          counts = {level: sum(1 for item in findings if item[0] == level) for level in ('error', 'warning', 'note', 'unknown')}
+          styles = getSampleStyleSheet()
+          styles.add(ParagraphStyle(name='ReportTitle', parent=styles['Title'], fontSize=22, leading=27, alignment=TA_CENTER, textColor=colors.HexColor('#17365D'), spaceAfter=8))
+          styles.add(ParagraphStyle(name='SmallCell', parent=styles['BodyText'], fontSize=8, leading=10, wordWrap='CJK'))
+          styles.add(ParagraphStyle(name='Section', parent=styles['Heading2'], textColor=colors.HexColor('#17365D'), spaceBefore=12, spaceAfter=6))
+          doc = SimpleDocTemplate(report, pagesize=landscape(A4), rightMargin=15*mm, leftMargin=15*mm, topMargin=15*mm, bottomMargin=15*mm, title='Snyk Code Security Report')
+          story = [Paragraph('Snyk Code Security Report', styles['ReportTitle']), Paragraph('Automated static code analysis · GitHub Actions', styles['Normal']), Spacer(1, 8*mm)]
+          status = 'PASSED' if exit_code == '0' else 'FAILED / FINDINGS DETECTED' if exit_code != 'unknown' else 'STATUS UNKNOWN'
+          story.append(Paragraph(f'<b>Scan status:</b> {escape(status)} &nbsp;&nbsp; <b>Snyk exit code:</b> {escape(exit_code)}', styles['BodyText']))
+          story.append(Paragraph('Executive summary', styles['Section']))
+          summary_data = [['Metric', 'Count'], ['Total findings', str(len(findings))], ['Error', str(counts['error'])], ['Warning', str(counts['warning'])], ['Note', str(counts['note'])], ['Unknown level', str(counts['unknown'])]]
+          summary_table = Table(summary_data, colWidths=[65*mm, 30*mm], hAlign='LEFT')
+          summary_table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#17365D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),('GRID',(0,0),(-1,-1),0.4,colors.HexColor('#CBD5E1')),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1F5F9')]),('PADDING',(0,0),(-1,-1),6)]))
+          story.extend([summary_table, Paragraph('Findings detail', styles['Section'])])
+          if findings:
+              rows = [[Paragraph('<b>Level</b>', styles['SmallCell']), Paragraph('<b>Finding</b>', styles['SmallCell']), Paragraph('<b>File</b>', styles['SmallCell']), Paragraph('<b>Line</b>', styles['SmallCell'])]]
+              for level, message, path, line in findings:
+                  rows.append([Paragraph(escape(level.upper()), styles['SmallCell']), Paragraph(escape(message), styles['SmallCell']), Paragraph(escape(path), styles['SmallCell']), Paragraph(escape(line), styles['SmallCell'])])
+              table = Table(rows, colWidths=[25*mm, 105*mm, 105*mm, 15*mm], repeatRows=1, hAlign='LEFT')
+              table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#17365D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('GRID',(0,0),(-1,-1),0.35,colors.HexColor('#CBD5E1')),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F8FAFC')]),('VALIGN',(0,0),(-1,-1),'TOP'),('PADDING',(0,0),(-1,-1),5)]))
+              story.append(table)
+          else:
+              story.append(Paragraph('No findings were present in the SARIF report, or the report was unavailable.', styles['BodyText']))
+          story.append(Spacer(1, 8*mm))
+          story.append(Paragraph('Source: Snyk Code SARIF output. Severity labels follow the levels supplied in the SARIF report.', styles['Italic']))
+          def footer(canvas, document):
+              canvas.saveState()
+              canvas.setFont('Helvetica', 8)
+              canvas.setFillColor(colors.HexColor('#64748B'))
+              canvas.drawString(15*mm, 8*mm, 'Confidential · Snyk Code automated report')
+              canvas.drawRightString(landscape(A4)[0]-15*mm, 8*mm, f'Page {document.page}')
+              canvas.restoreState()
+          doc.build(story, onFirstPage=footer, onLaterPages=footer)
+          print(f'Generated {report} with {len(findings)} findings.')
+          PY
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+
+      - name: Upload Snyk reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snyk-code-v2-reports
+          path: |
+            snyk-code-report.pdf
+            snyk-code.sarif
+            snyk-output.txt
+          if-no-files-found: ignore
+
+      - name: Enforce Snyk result
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        shell: bash
+        run: |
+          if [ -z "$SNYK_EXIT_CODE" ]; then
+            echo 'Snyk scan did not complete or its exit code was unavailable.'
+            exit 1
+          fi
+          exit "$SNYK_EXIT_CODE"
